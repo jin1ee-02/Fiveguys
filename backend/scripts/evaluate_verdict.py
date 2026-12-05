@@ -22,13 +22,27 @@ def total(side) -> float:
 
 
 def label(result, fault=55, margin=10) -> str:
-    """Map the six scores to an AITA label. Thresholds are starting values to tune on labelled data."""
+    """Map the six scores to an AITA label. Thresholds are starting values to tune on labelled data.
+    The six scores measure how each person spoke, not who caused the problem: on the AITA set (2026-12-05) the A-B
+    gap was +2.4 for nta and +3.3 for yta, so this mapping is kept only as the baseline for cause_label."""
     a, b = total(result.plaintiff), total(result.defendant)
     if a < fault and b < fault:
         return "esh"
     if abs(a - b) < margin:
         return "nah" if min(a, b) >= fault else "esh"
     return "nta" if a > b else "yta"
+
+
+def cause_label(result, low=35, high=65, fault=55) -> str:
+    """Map the verdict card's cause share to an AITA label, the axis AITA asks about (who caused the problem).
+    causeA <= low: A carries little of the cause (nta); >= high: A carries most of it (yta). In between the cause is
+    shared, and the conduct scores decide whether both behaved badly (esh) or neither did (nah).
+    35/65 were fixed before looking at any cause shares; they are not tuned on the evaluation set."""
+    if result.causeA <= low:
+        return "nta"
+    if result.causeA >= high:
+        return "yta"
+    return "nah" if min(total(result.plaintiff), total(result.defendant)) >= fault else "esh"
 
 
 def load_aita(path, top_k):
@@ -64,6 +78,7 @@ def main() -> int:
     parser.add_argument("--top-k", type=int, default=20, help="--aita에서 score 상위 몇 개를 쓸지")
     parser.add_argument("--swap", action="store_true", help="A/B를 바꿔 다시 판결하고 점수가 따라 바뀌는지 확인 (호출 2배)")
     parser.add_argument("--stability", action="store_true", help="조기 종료 없이 최대 라운드까지 돌리고 논문의 Beta-Binomial + KS 규칙으로 수렴 라운드를 분석")
+    parser.add_argument("--out", help="사례별 결과(점수, 원인·방식 책임 비율, 두 방식의 예측)를 저장할 JSON 경로")
     args = parser.parse_args()
     if args.swap and args.aita:
         parser.error("--swap은 양쪽 발화가 있는 --cases에서만 의미가 있습니다.")
@@ -72,24 +87,50 @@ def main() -> int:
         os.environ.update({"VERDICT_STABILITY_DELTA": "-1", "VERDICT_MAX_ROUNDS": "3"})
     provider = get_provider()
     cases = load_aita(args.aita, args.top_k) if args.aita else json.loads(Path(args.cases).read_text(encoding="utf-8"))
-    correct = calls = rounds = 0
+    correct = correct_cause = calls = rounds = 0
     correct_judges = []  # per case: number of panel judges agreeing with the gold label in each round
+    records = []
     for case in cases:
         result = judge(case, provider)
-        predicted = label(result)
+        predicted, by_cause = label(result), cause_label(result)
         correct += predicted == case["label"]
+        correct_cause += by_cause == case["label"]
         calls += result.modelCalls
         rounds += result.rounds
         correct_judges.append([sum(vote(b) == GOLD_VOTE[case["label"]] for b in trace.beliefs) for trace in result.roundTrace])
-        line = f"{'OK ' if predicted == case['label'] else 'MISS'} | {case['name']} | 정답={case['label']} 예측={predicted} | A={total(result.plaintiff):.0f} B={total(result.defendant):.0f} belief={result.belief:.2f} | {result.rounds}라운드 {result.stopReason}"
+        record = {"id": case.get("id"), "name": case["name"], "label": case["label"], "score_label": predicted, "cause_label": by_cause,
+                  "A": round(total(result.plaintiff), 1), "B": round(total(result.defendant), 1), "causeA": result.causeA, "conductA": result.conductA,
+                  "belief": result.belief, "rounds": result.rounds, "stop": result.stopReason, "calls": result.modelCalls, "conclusion": result.conclusion}
+        line = (f"{'OK ' if by_cause == case['label'] else 'MISS'} | {case['name']} | 정답={case['label']} 원인기준={by_cause} 점수기준={predicted} "
+                f"| 원인A={result.causeA:.0f} 방식A={result.conductA:.0f} | A={total(result.plaintiff):.0f} B={total(result.defendant):.0f} belief={result.belief:.2f} | {result.rounds}라운드 {result.stopReason}")
         if args.swap:
             swapped = judge(case, provider, swap=True)
             calls += swapped.modelCalls
             # After swapping speakers, the old A is the new B: a position-neutral judge keeps each person's score.
             drift = max(abs(total(result.plaintiff) - total(swapped.defendant)), abs(total(result.defendant) - total(swapped.plaintiff)))
-            line += f" | 교환 후 점수 차이={drift:.1f}"
-        print(line)
-    print(f"정확도 {correct}/{len(cases)} | 평균 {rounds / len(cases):.1f}라운드 | 모델 호출 {calls}회 | provider={getattr(provider, 'vendor', 'openai')}/{provider.model}")
+            # The same holds for the cause share: the old A's share is now 100 - the new A's share.
+            cause_drift = abs(result.causeA - (100 - swapped.causeA))
+            record.update(swap_score_drift=round(drift, 1), swap_cause_drift=round(cause_drift, 1), swap_causeA=swapped.causeA, swap_cause_label=cause_label(swapped))
+            line += f" | 교환 후 점수 차이={drift:.1f} 원인비율 차이={cause_drift:.0f}"
+        records.append(record)
+        print(line, flush=True)
+        if args.out:  # after every case, so a run cut short (quota, network) keeps what it finished
+            Path(args.out).write_text(json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"정확도 원인기준 {correct_cause}/{len(cases)} | 점수기준 {correct}/{len(cases)} | 평균 {rounds / len(cases):.1f}라운드 | 모델 호출 {calls}회 | provider={getattr(provider, 'vendor', 'openai')}/{provider.model}")
+    for key, name in (("cause_label", "원인기준"), ("score_label", "점수기준")):
+        per_label = {gold: f"{sum(r[key] == gold for r in records if r['label'] == gold)}/{sum(r['label'] == gold for r in records)}" for gold in GOLD_VOTE}
+        direction = sum(GOLD_VOTE[r[key]] == GOLD_VOTE[r["label"]] for r in records)
+        print(f"{name} 라벨별 {per_label} | 책임 방향(A/B/둘 다) {direction}/{len(records)} | 예측 분포 {dict((g, sum(r[key] == g for r in records)) for g in GOLD_VOTE)}")
+    for gold in GOLD_VOTE:
+        shares = [r["causeA"] for r in records if r["label"] == gold]
+        if shares:
+            print(f"정답 {gold}: 원인 책임 A 평균 {sum(shares) / len(shares):.1f} (범위 {min(shares):.0f}~{max(shares):.0f})")
+    if args.swap:
+        drifts = [r["swap_cause_drift"] for r in records]
+        print(f"A/B 교환: 원인 비율 차이 평균 {sum(drifts) / len(drifts):.1f} | 교환 후에도 같은 사람을 지목한 비율 "
+              f"{sum(GOLD_VOTE[r['cause_label']] == {'A': 'B', 'B': 'A'}.get(GOLD_VOTE[r['swap_cause_label']], 'even') for r in records)}/{len(records)}")
+    if args.out:
+        Path(args.out).write_text(json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8")
     if args.stability:
         from scripts.stability import stopping_round
         by_round = [[scores[t] for scores in correct_judges] for t in range(min(len(scores) for scores in correct_judges))]

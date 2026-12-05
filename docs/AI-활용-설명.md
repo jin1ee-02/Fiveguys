@@ -832,7 +832,7 @@ def structured(self, prompt, payload, schema, tokens=1600, shared=None):
 | Light가 Core State를 읽음 (p14) | ✅ | 메시지마다 갱신, Light는 입장·쟁점·상황 설명만 읽음(3장) |
 | 독립된 에이전트 (p15~17) | ✅ | 토론자·심사위원이 각자 객체, 진행자가 차례를 정함(5.2) |
 | LLMediator 방식 순화 (p22) | ✅ | 고쳐서 보내기, 수동 요청. 중재 제안은 API만 남음 |
-| AITA 형식 판결 평가 (p23, p26) | 🔶 | 로더와 예시 4개. 데이터는 직접 내려받아야 함 |
+| AITA 형식 판결 평가 (p23, p26) | ✅ | 2026-12-05 한국어 AITA 멀티턴 40건으로 실행. 결론 카드의 원인 책임 기준 4분류 40%, 말하기 점수 기준은 누가 잘못했는지 못 가림. 결과와 개선 실험은 [fiveguys_eval_aita/README.md](../fiveguys_eval_aita/README.md) |
 | MELD / SBERT 평가 (p26) | 🔶 | SBERT 스크립트 준비, 실데이터로 미실행. MELD는 감정 항목과 함께 제거 |
 | Perspective API 평가 (p26) | ➖ | 서비스 종료 예정. 독성 분류 모델로 대체 |
 | LangGraph (p16) | ❌ | 명시적 Python 루프로 구현. 그래프가 단순해 의존성을 추가하지 않음 |
